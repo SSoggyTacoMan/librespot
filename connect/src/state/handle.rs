@@ -10,9 +10,13 @@ use protobuf::MessageField;
 
 impl ConnectState {
     pub fn handle_shuffle(&mut self, shuffle: bool) -> Result<(), Error> {
+        // A refused shuffle must not rebuild the DJ's ordered tracks.
+        if self.is_dj() && !self.shuffling_context() {
+            return Ok(());
+        }
         self.set_shuffle(shuffle);
 
-        if shuffle {
+        if self.shuffling_context() {
             return self.shuffle_new();
         }
 

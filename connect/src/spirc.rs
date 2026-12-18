@@ -248,6 +248,7 @@ enum SpircCommand {
     Pause,
     Prev,
     Next,
+    DjNextSet(String),
     VolumeUp,
     VolumeDown,
     Shutdown,
@@ -593,6 +594,14 @@ impl Spirc {
     /// Does nothing if we are not the active device.
     pub fn next(&self) -> Result<(), Error> {
         Ok(self.commands.send(SpircCommand::Next)?)
+    }
+
+    /// Skips to the DJ's next set, the one whose first row has `uid` (from
+    /// [`PlayerEvent::DjStateChanged`]), keeping manually queued tracks. A
+    /// uid that is no longer the next set's is refused with
+    /// [`PlayerEvent::DjJumpRejected`], as is a device that isn't active.
+    pub fn dj_next_set(&self, uid: String) -> Result<(), Error> {
+        Ok(self.commands.send(SpircCommand::DjNextSet(uid))?)
     }
 
     /// Increases the volume by configured steps of [ConnectConfig].
@@ -1087,6 +1096,10 @@ impl SpircTask {
             // `set_volume` records it in the device state and the mixer and
             // withholds the player event, and activation then reports it.
             SpircCommand::SetVolume(volume) => self.set_volume(volume),
+            SpircCommand::DjNextSet(_) if !self.connect_state.is_active() => {
+                self.player.emit_dj_jump_rejected();
+                return Ok(());
+            }
             _ if !self.connect_state.is_active() => {
                 warn!("SpircCommand::{cmd:?} will be ignored while Not Active")
             }
@@ -1103,6 +1116,7 @@ impl SpircTask {
             SpircCommand::Pause => self.handle_pause(),
             SpircCommand::Prev => self.handle_prev()?,
             SpircCommand::Next => self.handle_next(None)?,
+            SpircCommand::DjNextSet(uid) => self.handle_dj_next_set(&uid)?,
             SpircCommand::VolumeUp => self.handle_volume_up(),
             SpircCommand::VolumeDown => self.handle_volume_down(),
             SpircCommand::Shuffle(shuffle) => self.handle_shuffle(shuffle)?,
@@ -1129,9 +1143,9 @@ impl SpircTask {
             PlayerEvent::Playing { .. }
             | PlayerEvent::Paused { .. }
             | PlayerEvent::Stopped { .. } => Some(PlayerUpdateReason::PlayPauseChanged),
-            PlayerEvent::Seeked { .. } | PlayerEvent::PositionCorrection { .. } => {
-                Some(PlayerUpdateReason::SeekChanged)
-            }
+            PlayerEvent::Seeked { .. }
+            | PlayerEvent::PositionCorrection { .. }
+            | PlayerEvent::Narration { .. } => Some(PlayerUpdateReason::SeekChanged),
             PlayerEvent::ShuffleChanged { .. } => Some(PlayerUpdateReason::ShuffleChanged),
             PlayerEvent::RepeatChanged { .. } => Some(PlayerUpdateReason::RepeatChanged),
             PlayerEvent::SetQueue { .. } => Some(PlayerUpdateReason::QueueChanged),
@@ -1163,6 +1177,18 @@ impl SpircTask {
         }
 
         match event {
+            // A DJ line holds the track's position still, so the clock that
+            // other devices run from restarts when one starts or ends.
+            PlayerEvent::Narration { position_ms, .. } => {
+                let now = self.now_ms();
+                self.connect_state.update_position(position_ms, now);
+                if let SpircPlayStatus::Playing {
+                    nominal_start_time, ..
+                } = &mut self.play_status
+                {
+                    *nominal_start_time = now - i64::from(position_ms);
+                }
+            }
             PlayerEvent::EndOfTrack { .. } => {
                 let next_track = self
                     .connect_state
@@ -1966,7 +1992,9 @@ impl SpircTask {
             self.connect_state.set_repeat_track(options.repeat_track);
         }
 
-        if matches!(cmd_options.context_options, Some(LoadContextOptions::Options(ref o)) if o.shuffle)
+        // The effective option: the DJ refuses shuffle.
+        if self.connect_state.shuffling_context()
+            && matches!(cmd_options.context_options, Some(LoadContextOptions::Options(ref o)) if o.shuffle)
         {
             if let Some(index) = index {
                 self.connect_state.set_current_track(index)?;
@@ -2488,7 +2516,29 @@ impl SpircTask {
         }
     }
 
+    fn handle_dj_next_set(&mut self, uid: &str) -> Result<(), Error> {
+        if let Err(why) = self.connect_state.jump_to_dj_set(uid) {
+            debug!("DJ set change refused: {why}");
+            self.player.emit_dj_jump_rejected();
+            return Ok(());
+        }
+        self.load_track_as_jump(true, 0, true)?;
+        self.add_autoplay_resolving_when_required();
+        Ok(())
+    }
+
     fn load_track(&mut self, start_playing: bool, position_ms: u32) -> Result<(), Error> {
+        self.load_track_as_jump(start_playing, position_ms, false)
+    }
+
+    /// A jump into a new set opens with the DJ's `jump` line rather than the
+    /// in-sequence introduction.
+    fn load_track_as_jump(
+        &mut self,
+        start_playing: bool,
+        position_ms: u32,
+        jump: bool,
+    ) -> Result<(), Error> {
         if self.connect_state.current_track(MessageField::is_none) {
             debug!("current track is none, stopping playback");
             self.handle_stop();
@@ -2497,8 +2547,11 @@ impl SpircTask {
 
         let current_uri = self.connect_state.current_track(|t| &t.uri);
         let id = SpotifyUri::from_uri(current_uri)?;
-        self.player
-            .set_narration(id.clone(), self.connect_state.current_narration());
+        let mut narration = self.connect_state.current_narration();
+        if let Some(lines) = narration.as_mut().filter(|_| jump) {
+            lines.retain(|key, _| !key.starts_with("narration.intro."));
+        }
+        self.player.set_narration(id.clone(), narration);
         self.player.load(id, start_playing, position_ms);
 
         self.connect_state
@@ -2516,6 +2569,12 @@ impl SpircTask {
     async fn notify(&mut self) -> Result<(), Error> {
         self.prefetch_upcoming_tracks();
         self.connect_state.set_status(&self.play_status);
+        // The player sends this on only when it changes.
+        let dj = self.connect_state.is_active() && self.connect_state.is_dj();
+        self.player.emit_dj_state(
+            dj.then(|| self.connect_state.context_uri().clone()),
+            dj.then(|| self.connect_state.next_dj_set()).flatten(),
+        );
 
         if self.connect_state.is_playing() {
             self.connect_state
