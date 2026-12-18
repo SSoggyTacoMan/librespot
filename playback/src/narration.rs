@@ -69,6 +69,7 @@ pub(crate) async fn narrate(
         track_done: false,
         outro,
         end_ms: position_ms,
+        speaking: false,
     })
 }
 
@@ -177,6 +178,8 @@ struct Narrated {
     track_done: bool,
     outro: Option<Line>,
     end_ms: u32,
+    /// Whether the last packet returned was a line.
+    speaking: bool,
 }
 
 impl AudioDecoder for Narrated {
@@ -194,12 +197,14 @@ impl AudioDecoder for Narrated {
             skipped: false,
         };
 
+        self.speaking = true;
         if let Some(intro) = &mut self.intro {
             match intro.next() {
                 Some(packet) => return Ok(Some((at(self.end_ms), packet))),
                 None => self.intro = None,
             }
         }
+        self.speaking = false;
         if !self.track_done {
             match self.track.next_packet()? {
                 Some((position, packet)) => {
@@ -211,11 +216,18 @@ impl AudioDecoder for Narrated {
         }
         if let Some(outro) = &mut self.outro {
             match outro.next() {
-                Some(packet) => return Ok(Some((at(self.end_ms), packet))),
+                Some(packet) => {
+                    self.speaking = true;
+                    return Ok(Some((at(self.end_ms), packet)));
+                }
                 None => self.outro = None,
             }
         }
         Ok(None)
+    }
+
+    fn is_narration(&self) -> bool {
+        self.speaking
     }
 }
 
@@ -263,6 +275,7 @@ mod tests {
             track_done: false,
             outro: None,
             end_ms: 0,
+            speaking: false,
         };
         assert_eq!(drain(&mut narrated), [0, 10, 20]);
     }
@@ -275,6 +288,23 @@ mod tests {
     }
 
     #[test]
+    fn only_the_lines_count_as_narration() {
+        let mut narrated = Narrated {
+            intro: line(2),
+            track: Box::new(Fake { next: 0, n: 2 }),
+            track_done: false,
+            outro: line(1),
+            end_ms: 0,
+            speaking: false,
+        };
+        let mut speaking = Vec::new();
+        while narrated.next_packet().unwrap().is_some() {
+            speaking.push(narrated.is_narration());
+        }
+        assert_eq!(speaking, [true, true, false, false, true]);
+    }
+
+    #[test]
     fn the_dj_speaks_before_and_after_at_the_tracks_edges() {
         let mut narrated = Narrated {
             intro: line(2),
@@ -282,6 +312,7 @@ mod tests {
             track_done: false,
             outro: line(2),
             end_ms: 0,
+            speaking: false,
         };
         let packets: Vec<_> = std::iter::from_fn(|| narrated.next_packet().unwrap())
             .map(|(position, packet)| (position.position_ms, packet.samples().unwrap()[0]))
@@ -308,6 +339,7 @@ mod tests {
             track_done: false,
             outro: line(1),
             end_ms: 0,
+            speaking: false,
         };
         narrated.next_packet().unwrap();
         narrated.seek(30).unwrap();
@@ -322,6 +354,7 @@ mod tests {
             track_done: false,
             outro: None,
             end_ms: 0,
+            speaking: false,
         };
         assert_eq!(drain(&mut narrated), [0, 10, 20, 30, 40]);
         narrated.seek(20).unwrap();

@@ -112,6 +112,11 @@ struct PlayerInternal {
     narrations: HashMap<SpotifyUri, Narration>,
     /// The lines the current track's decoder was built with.
     playing_narration: Option<Narration>,
+    narration_enabled: bool,
+    /// Whether the last packet played was a DJ line.
+    narrating: bool,
+    /// The DJ state last sent, so it is sent only when it changes.
+    dj_state: (Option<String>, Option<DjSet>),
 
     player_id: usize,
     play_request_id_generator: SeqGenerator<u64>,
@@ -228,6 +233,25 @@ enum PlayerCommand {
         next_tracks: Vec<QueueTrack>,
         prev_tracks: Vec<QueueTrack>,
     },
+    SetNarrationEnabled(bool),
+    EmitDjState {
+        context_uri: Option<String>,
+        next_set: Option<DjSet>,
+    },
+    EmitDjJumpRejected,
+}
+
+/// Where the DJ's next set starts: the first upcoming track of a new segment
+/// that the DJ introduces with a jump line. No narration script leaves the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DjSet {
+    pub uri: String,
+    /// The context row's uid. A set can repeat a track, so the uid, not the
+    /// uri, names the occurrence to jump to.
+    pub uid: String,
+    /// The context rows skipped to get there, the set's first track included;
+    /// manually queued tracks stay and are not listed.
+    pub consumed: Vec<String>,
 }
 
 /// Represents a track in the queue with its URI and provider.
@@ -239,6 +263,23 @@ pub struct QueueTrack {
 
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
+    /// A DJ line started or ended. The track's position holds still while
+    /// one plays: at 0 before the track, at its end after it.
+    Narration {
+        play_request_id: u64,
+        track_id: SpotifyUri,
+        position_ms: u32,
+        active: bool,
+    },
+    /// The DJ session this device plays, or none, and where its next set
+    /// starts, when one is ready. Sent when either changes.
+    DjStateChanged {
+        context_uri: Option<String>,
+        next_set: Option<DjSet>,
+    },
+    /// A next-set request was refused: the set moved on, or this device no
+    /// longer plays the DJ.
+    DjJumpRejected,
     // Play request id changed
     PlayRequestIdChanged {
         play_request_id: u64,
@@ -388,6 +429,9 @@ impl PlayerEvent {
                 play_request_id, ..
             }
             | PositionCorrection {
+                play_request_id, ..
+            }
+            | Narration {
                 play_request_id, ..
             }
             | Seeked {
@@ -632,6 +676,9 @@ impl Player {
                 auto_normalise_as_album: false,
                 narrations: HashMap::new(),
                 playing_narration: None,
+                narration_enabled: true,
+                narrating: false,
+                dj_state: (None, None),
 
                 player_id,
                 play_request_id_generator: SeqGenerator::new(0),
@@ -797,6 +844,23 @@ impl Player {
 
     pub fn emit_auto_play_changed_event(&self, auto_play: bool) {
         self.command(PlayerCommand::EmitAutoPlayChangedEvent(auto_play));
+    }
+
+    /// Whether tracks are loaded with their DJ lines. Off plays the DJ's music
+    /// without fetching or speaking any line; it applies from the next load.
+    pub fn set_narration_enabled(&self, enabled: bool) {
+        self.command(PlayerCommand::SetNarrationEnabled(enabled));
+    }
+
+    pub fn emit_dj_state(&self, context_uri: Option<String>, next_set: Option<DjSet>) {
+        self.command(PlayerCommand::EmitDjState {
+            context_uri,
+            next_set,
+        });
+    }
+
+    pub fn emit_dj_jump_rejected(&self) {
+        self.command(PlayerCommand::EmitDjJumpRejected);
     }
 
     pub fn emit_set_queue_event(
@@ -1818,6 +1882,7 @@ impl Future for PlayerInternal {
 
             if self.state.is_playing() {
                 self.ensure_sink_running();
+                let was_narrating = self.narrating;
 
                 if let PlayerState::Playing {
                     ref track_id,
@@ -1832,6 +1897,21 @@ impl Future for PlayerInternal {
                     let track_id = track_id.clone();
                     match decoder.next_packet() {
                         Ok(result) => {
+                            let narrating = decoder.is_narration();
+                            let narration_event = (narrating != was_narrating).then(|| {
+                                // The track's clock restarts from here once the line ends.
+                                *reported_nominal_start_time = None;
+                                PlayerEvent::Narration {
+                                    play_request_id,
+                                    track_id: track_id.clone(),
+                                    position_ms: result
+                                        .as_ref()
+                                        .map_or(*stream_position_ms, |(position, _)| {
+                                            position.position_ms
+                                        }),
+                                    active: narrating,
+                                }
+                            });
                             if let Some((ref packet_position, ref packet)) = result {
                                 let new_stream_position_ms = packet_position.position_ms;
                                 let expected_position_ms = std::mem::replace(
@@ -1931,6 +2011,10 @@ impl Future for PlayerInternal {
                                 }
                             }
 
+                            if let Some(event) = narration_event {
+                                self.narrating = narrating;
+                                self.send_event(event);
+                            }
                             self.handle_packet(result, normalisation_factor);
                         }
                         Err(e) => {
@@ -2272,7 +2356,8 @@ impl PlayerInternal {
         loaded_track: PlayerLoadedTrackData,
         start_playback: bool,
     ) {
-        self.playing_narration = self.narrations.get(&track_id).cloned();
+        self.playing_narration = self.narration_for(&track_id).cloned();
+        self.narrating = false;
         let audio_item = Box::new(loaded_track.audio_item.clone());
 
         self.send_event(PlayerEvent::TrackChanged { audio_item });
@@ -2338,7 +2423,14 @@ impl PlayerInternal {
 
     /// Whether the current decoder speaks the lines `track_id` now has, so it can be reused.
     fn speaks_current_lines(&self, track_id: &SpotifyUri) -> bool {
-        self.narrations.get(track_id) == self.playing_narration.as_ref()
+        self.narration_for(track_id) == self.playing_narration.as_ref()
+    }
+
+    /// The lines a load of `track_id` speaks: none while narration is off.
+    fn narration_for(&self, track_id: &SpotifyUri) -> Option<&Narration> {
+        self.narrations
+            .get(track_id)
+            .filter(|_| self.narration_enabled)
     }
 
     fn handle_command_load(
@@ -2818,7 +2910,10 @@ impl PlayerInternal {
                     | PlayerPreload::Ready { track_id: id, .. } => *id == track_id,
                     PlayerPreload::None => false,
                 };
-                if preloaded && self.narrations.get(&track_id) != narration.as_ref() {
+                if preloaded
+                    && self.narration_for(&track_id)
+                        != narration.as_ref().filter(|_| self.narration_enabled)
+                {
                     self.preload = PlayerPreload::None;
                 }
                 match narration {
@@ -2835,6 +2930,33 @@ impl PlayerInternal {
                     }
                 }
             }
+
+            PlayerCommand::SetNarrationEnabled(enabled) => {
+                if self.narration_enabled != enabled {
+                    self.narration_enabled = enabled;
+                    // A preload was built with the old choice.
+                    if !matches!(self.preload, PlayerPreload::None) {
+                        self.preload = PlayerPreload::None;
+                    }
+                }
+            }
+
+            PlayerCommand::EmitDjState {
+                context_uri,
+                next_set,
+            } => {
+                let state = (context_uri, next_set);
+                if self.dj_state != state {
+                    self.dj_state = state.clone();
+                    let (context_uri, next_set) = state;
+                    self.send_event(PlayerEvent::DjStateChanged {
+                        context_uri,
+                        next_set,
+                    });
+                }
+            }
+
+            PlayerCommand::EmitDjJumpRejected => self.send_event(PlayerEvent::DjJumpRejected),
 
             PlayerCommand::EmitFilterExplicitContentChangedEvent(filter) => {
                 self.send_event(PlayerEvent::FilterExplicitContentChanged { filter });
@@ -2897,7 +3019,7 @@ impl PlayerInternal {
             .expect(PREFETCHES_POISON_MSG)
             .remove(&spotify_uri)
             .map(Prefetch::into_prefetched);
-        let narration = self.narrations.get(&spotify_uri).cloned();
+        let narration = self.narration_for(&spotify_uri).cloned();
 
         let (result_tx, result_rx) = oneshot::channel();
 
@@ -3067,6 +3189,19 @@ impl fmt::Debug for PlayerCommand {
                 .field(&next_tracks.len())
                 .field(&prev_tracks.len())
                 .finish(),
+            PlayerCommand::SetNarrationEnabled(enabled) => f
+                .debug_tuple("SetNarrationEnabled")
+                .field(&enabled)
+                .finish(),
+            PlayerCommand::EmitDjState {
+                context_uri,
+                next_set,
+            } => f
+                .debug_struct("EmitDjState")
+                .field("context_uri", &context_uri)
+                .field("next_set", &next_set.as_ref().map(|set| &set.uid))
+                .finish(),
+            PlayerCommand::EmitDjJumpRejected => f.debug_tuple("EmitDjJumpRejected").finish(),
         }
     }
 }
