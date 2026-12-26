@@ -79,6 +79,28 @@ fn has_script(narration: &Narration, kind: &str) -> bool {
         .is_some_and(|ssml| !ssml.is_empty())
 }
 
+/// The language an SSML script says it is in, on its `speak` element, or
+/// nothing.
+fn script_language(ssml: &str) -> &str {
+    let Some((_, rest)) = ssml.split_once("<speak") else {
+        return "";
+    };
+    let element = rest.split('>').next().unwrap_or_default();
+    let Some((_, value)) = element.split_once("xml:lang=") else {
+        return "";
+    };
+    let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return "";
+    };
+    let language = value[1..].split(quote).next().unwrap_or_default();
+    let tag = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    if language.len() <= 35 && language.chars().all(tag) {
+        language
+    } else {
+        ""
+    }
+}
+
 async fn line(
     session: &Session,
     config: &PlayerConfig,
@@ -97,7 +119,16 @@ async fn line(
     };
 
     let spclient = session.spclient();
-    let fetch = spclient.get_narration(field("ssml"), field("voice"), field("tts_provider"));
+    let language = match field("language") {
+        "" => script_language(field("ssml")),
+        language => language,
+    };
+    let fetch = spclient.get_narration(
+        field("ssml"),
+        field("voice"),
+        field("tts_provider"),
+        language,
+    );
     let mp3 = match tokio::time::timeout(TIMEOUT, fetch).await {
         Ok(Ok(mp3)) => mp3,
         Ok(Err(e)) => {
@@ -235,6 +266,25 @@ impl AudioDecoder for Narrated {
 mod tests {
     use super::*;
     use crate::decoder::DecoderError;
+
+    #[test]
+    fn a_script_says_its_own_language() {
+        for (ssml, language) in [
+            (
+                r#"<speak version="1.1" xml:lang="es-MX">Hola</speak>"#,
+                "es-MX",
+            ),
+            ("<speak xml:lang='de'>Hallo</speak>", "de"),
+            ("<speak>Hi</speak>", ""),
+            // A phrase in another language is not the script's.
+            (r#"<speak>Hi <lang xml:lang="fr">Paul</lang></speak>"#, ""),
+            (r#"<speak xml:lang="not a tag">Hi</speak>"#, ""),
+            ("<speak xml:lang=", ""),
+            ("plain words", ""),
+        ] {
+            assert_eq!(script_language(ssml), language, "{ssml}");
+        }
+    }
 
     /// A track of `n` one-sample packets, 10 ms apart.
     struct Fake {

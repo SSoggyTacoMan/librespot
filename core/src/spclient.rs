@@ -122,6 +122,17 @@ pub struct TransferRequest {
     pub transfer_options: TransferOptions,
 }
 
+/// The voice called `name`. DJ names its voices `VOICE<number>` and gains new
+/// ones, each with its language, so a number this protocol file does not list
+/// is passed on: the first voice would read another language's script in English.
+fn narration_voice(name: &str) -> EnumOrUnknown<TtsVoice> {
+    let number = || name.strip_prefix("VOICE")?.parse().ok();
+    match TtsVoice::from_str(name) {
+        Some(voice) => voice.into(),
+        None => number().map_or(TtsVoice::VOICE1.into(), EnumOrUnknown::from_i32),
+    }
+}
+
 impl SpClient {
     pub fn set_strategy(&self, strategy: RequestStrategy) {
         self.lock(|inner| inner.strategy = strategy)
@@ -953,19 +964,21 @@ impl SpClient {
         self.session().http_client().request_body(request).await
     }
 
-    /// Synthesizes a DJ narration script: 44.1 kHz MP3 in the named voice. The
-    /// service answers with a redirect to the audio, which is fetched up to
+    /// Synthesizes a DJ narration script: 44.1 kHz MP3 in the named voice.
+    /// `language` is the script's, empty when it does not say. The service answers with a redirect to the audio, which is fetched up to
     /// `MAX_NARRATION_BYTES`.
     pub async fn get_narration(
         &self,
         ssml: &str,
         voice: &str,
         provider: &str,
+        language: &str,
     ) -> Result<Bytes, Error> {
         let mut tts = TtsRequest::new();
         tts.set_ssml(ssml.to_string());
         tts.audio_format = AudioFormat::MP3.into();
-        tts.tts_voice = TtsVoice::from_str(voice).unwrap_or(TtsVoice::VOICE1).into();
+        tts.language = language.to_string();
+        tts.tts_voice = narration_voice(voice);
         tts.tts_provider = TtsProvider::from_str(provider)
             .unwrap_or(TtsProvider::SONANTIC_FAST)
             .into();
@@ -1274,5 +1287,19 @@ mod lexicon_tests {
         assert!(lexicon_endpoint("hm://keymaster/token/authenticated").is_err());
         assert!(lexicon_endpoint("hm://lexicon-session-provider/../keymaster").is_err());
         assert!(lexicon_endpoint("https://lexicon-session-provider/").is_err());
+    }
+}
+
+#[cfg(test)]
+mod narration_tests {
+    use super::{TtsVoice, narration_voice};
+
+    #[test]
+    fn a_voice_newer_than_the_protocol_file_is_asked_for_by_number() {
+        assert_eq!(narration_voice("VOICE4"), TtsVoice::VOICE4.into());
+        assert_eq!(narration_voice("VOICE9001").value(), 9001);
+        for unnamed in ["", "voice", "VOICE", "VOICEx"] {
+            assert_eq!(narration_voice(unnamed), TtsVoice::VOICE1.into());
+        }
     }
 }
