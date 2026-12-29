@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [connect] Play Spotify's Smart Shuffle: follow the `context_enhancement` mode other clients set, read playlists and Liked Songs through its lens, keep each recommendation's `enhanced_recommendation` provider, and advertise `supports_smart_shuffle_mode`; add `Spirc::smart_shuffle`, `Spirc::dismiss_recommendation` and `Options::smart_shuffle` (breaking)
+- [core] Add `SpClient::reset_recommendations` and `SpClient::dismiss_recommendation`, and keep the `modes` of a `set_options` command (breaking)
 - [core] Add `AudioKeyManager::try_request`, which asks for a key once and not at all while the session waits after a refusal, and `AudioKeyManager::is_backing_off`; `AudioKeyError` gains a `BackingOff` variant (breaking)
 - [core] Add `SpClient::get_buddylist` and `SpClient::get_listening_activity` to read what the people the user follows are listening to
 - [core] Add `Cache::with_memory_credentials` to keep credentials in memory instead of a file, for applications that store them in their own protected store

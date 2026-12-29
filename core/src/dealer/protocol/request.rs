@@ -9,7 +9,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt::{Display, Formatter};
+use std::{
+    collections::HashMap,
+    fmt::{Display, Formatter},
+};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Request {
@@ -149,6 +152,8 @@ pub struct SetOptionsCommand {
     pub shuffling_context: Option<bool>,
     pub repeating_context: Option<bool>,
     pub repeating_track: Option<bool>,
+    /// Playback modes by name, like Smart Shuffle's `context_enhancement`.
+    pub modes: Option<HashMap<String, String>>,
     pub options: Option<OptionsOptions>,
     pub logging_params: LoggingParams,
 }
@@ -214,4 +219,30 @@ pub struct LoggingParams {
     pub command_initiated_time: Option<i64>,
     pub page_instance_ids: Option<Vec<String>>,
     pub command_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_options_keeps_the_modes_it_switches() {
+        let command = |modes: &str| {
+            let json = format!(
+                r#"{{"endpoint":"set_options","shuffling_context":true,{modes}"logging_params":{{}}}}"#
+            );
+            match serde_json::from_str(&json).unwrap() {
+                Command::SetOptions(options) => options,
+                other => panic!("parsed as {other}"),
+            }
+        };
+
+        let smart = command(r#""modes":{"context_enhancement":"RECOMMENDATION"},"#);
+        assert_eq!(smart.shuffling_context, Some(true));
+        assert_eq!(
+            smart.modes.unwrap()["context_enhancement"],
+            "RECOMMENDATION"
+        );
+        assert!(command("").modes.is_none());
+    }
 }

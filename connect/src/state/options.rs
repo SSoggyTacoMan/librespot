@@ -17,7 +17,7 @@ pub(crate) struct ShuffleState {
 }
 
 impl ConnectState {
-    fn add_options_if_empty(&mut self) {
+    pub(super) fn add_options_if_empty(&mut self) {
         if self.player().options.is_none() {
             self.player_mut().options = MessageField::some(ContextPlayerOptions::new())
         }
@@ -47,6 +47,7 @@ impl ConnectState {
     }
 
     pub fn reset_options(&mut self) {
+        self.set_smart_shuffle(false);
         self.set_shuffle(false);
         self.set_repeat_track(false);
         self.set_repeat_context(false);
@@ -89,9 +90,16 @@ impl ConnectState {
 
         self.reset_context(ResetContext::DefaultIndex);
 
+        let enhanced = self.is_enhanced();
+        if enhanced {
+            self.shuffle_enhanced(seed, initial_track);
+        }
+
         let ctx = self.get_context_mut(ContextType::Default)?;
-        ctx.tracks
-            .shuffle_with_seed(seed, |f| f.uri == initial_track);
+        if !enhanced {
+            ctx.tracks
+                .shuffle_with_seed(seed, |f| f.uri == initial_track);
+        }
 
         ctx.set_initial_track(initial_track);
         ctx.set_shuffle_seed(seed);
