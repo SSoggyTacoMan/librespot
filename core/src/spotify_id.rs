@@ -164,6 +164,8 @@ impl TryFrom<&[u8]> for SpotifyId {
     }
 }
 
+// Callers use `SpotifyId::try_from(&str)`; switching to `FromStr` would break that public API.
+#[allow(clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for SpotifyId {
     type Error = crate::Error;
     fn try_from(src: &str) -> Result<Self, Self::Error> {

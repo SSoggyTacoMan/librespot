@@ -24,7 +24,8 @@ use crate::{
         extended_metadata::BatchedEntityRequest,
         extended_metadata::{BatchedExtensionResponse, EntityRequest, ExtensionQuery},
         extension_kind::ExtensionKind,
-        playlist4_external::ListChanges,
+        playlist4_external::{ListChanges, ListSignals},
+        signal_model::Signal,
         tts_resolve::resolve_request::{AudioFormat, TtsProvider, TtsVoice},
     },
     token::Token,
@@ -41,7 +42,7 @@ use hyper::{
     header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, LOCATION, RANGE},
 };
 use hyper_util::client::legacy::ResponseFuture;
-use protobuf::{Enum, EnumOrUnknown, Message, MessageFull};
+use protobuf::{CodedOutputStream, Enum, EnumOrUnknown, Message, MessageFull};
 use rand::RngCore;
 use serde::Serialize;
 use sysinfo::System;
@@ -1169,6 +1170,49 @@ impl SpClient {
         self.request(&Method::GET, &endpoint, None, None).await
     }
 
+    /// Asks for a new set of Smart Shuffle recommendations for a playlist, as
+    /// Spotify's clients do when Smart Shuffle is turned on.
+    pub async fn reset_recommendations(&self, playlist_uri: &str) -> SpClientResult {
+        self.emit_enhance_signal(playlist_uri, "reset", None).await
+    }
+
+    /// Drops the Smart Shuffle recommendation whose row in the playlist's enhanced
+    /// context has `uid`, so Spotify stops offering it there.
+    pub async fn dismiss_recommendation(&self, playlist_uri: &str, uid: &str) -> SpClientResult {
+        self.emit_enhance_signal(playlist_uri, "minus", Some(uid))
+            .await
+    }
+
+    async fn emit_enhance_signal(
+        &self,
+        playlist_uri: &str,
+        identifier: &str,
+        uid: Option<&str>,
+    ) -> SpClientResult {
+        let SpotifyUri::Playlist { id, .. } = SpotifyUri::from_uri(playlist_uri)? else {
+            return Err(Error::invalid_argument("only playlists take signals"));
+        };
+        let signals = ListSignals {
+            emitted_signals: vec![Signal {
+                identifier: identifier.to_string(),
+                data: enhance_signal_data(uid)?,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        self.request_with_protobuf(
+            &Method::POST,
+            &format!(
+                "/playlist/v2/playlist/{}/signals?spotify-apply-lenses={ENHANCE_LENS}",
+                id.to_base62()
+            ),
+            None,
+            &signals,
+        )
+        .await
+    }
+
     /// Triggers the transfers of the playback from one device to another
     ///
     /// Using the same `device_id` for `from_device_id` and `to_device_id`, initiates the transfer
@@ -1194,6 +1238,25 @@ impl SpClient {
     }
 }
 
+const ENHANCE_LENS: &str = "enhance";
+
+/// A signal's data names its lens in field 1 and, for a signal about one row, the
+/// row's id in field 3. A row's uid is that id in hex.
+fn enhance_signal_data(uid: Option<&str>) -> Result<Vec<u8>, Error> {
+    let mut data = Vec::new();
+    let mut output = CodedOutputStream::vec(&mut data);
+    output.write_string(1, ENHANCE_LENS)?;
+    if let Some(uid) = uid {
+        let item_id = HEXUPPER_PERMISSIVE
+            .decode(uid.as_bytes())
+            .map_err(Error::invalid_argument)?;
+        output.write_bytes(3, &item_id)?;
+    }
+    output.flush()?;
+    drop(output);
+    Ok(data)
+}
+
 fn playlist_range_endpoint(playlist_id: &SpotifyId, from: usize, length: usize) -> String {
     format!(
         "/playlist/v2/playlist/{}?decorate=revision,length,attributes,owner&from={from}&length={length}",
@@ -1204,6 +1267,19 @@ fn playlist_range_endpoint(playlist_id: &SpotifyId, from: usize, length: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recommendation_signal_names_its_lens_and_row() {
+        let reset = enhance_signal_data(None).unwrap();
+        assert_eq!(
+            data_encoding::BASE64.encode(&reset),
+            "CgdlbmhhbmNl",
+            "what Spotify's web player sends"
+        );
+        let minus = enhance_signal_data(Some("00ffA1")).unwrap();
+        assert_eq!(minus, [&reset[..], &[0x1a, 3, 0x00, 0xff, 0xa1]].concat());
+        assert!(enhance_signal_data(Some("not a row")).is_err());
+    }
 
     #[test]
     fn a_playlist_window_names_its_range_and_decorations() {

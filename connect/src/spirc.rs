@@ -1,5 +1,5 @@
 use crate::{
-    LoadContextOptions, LoadRequestOptions, PlayContext,
+    LoadContextOptions, LoadRequestOptions, Options, PlayContext,
     context_resolver::{ContextAction, ContextResolver, LEXICON_CONTEXT_URL, ResolveContext},
     core::{
         Error, Session, SpotifyUri,
@@ -34,6 +34,7 @@ use crate::{
     state::{
         context::{ContextType, ResetContext},
         provider::IsProvider,
+        smart_shuffle::{self, enhanced_playlist, names_lens},
         {ConnectConfig, ConnectState},
     },
 };
@@ -253,6 +254,8 @@ enum SpircCommand {
     VolumeDown,
     Shutdown,
     Shuffle(bool),
+    SmartShuffle(bool),
+    DismissRecommendation(String),
     Repeat(bool),
     RepeatTrack(bool),
     Disconnect { pause: bool },
@@ -629,6 +632,32 @@ impl Spirc {
         Ok(self.commands.send(SpircCommand::Shuffle(shuffle))?)
     }
 
+    /// Turns Spotify's Smart Shuffle on, which shuffles and mixes
+    /// recommendations in, or off, leaving the playback shuffled as before.
+    ///
+    /// Only playlists and Liked Songs have recommendations; anything else is
+    /// just shuffled. The player state's `context_enhancement` mode says which
+    /// it became, and each recommendation has the `enhanced_recommendation`
+    /// provider.
+    ///
+    /// Does nothing if we are not the active device.
+    pub fn smart_shuffle(&self, smart_shuffle: bool) -> Result<(), Error> {
+        Ok(self
+            .commands
+            .send(SpircCommand::SmartShuffle(smart_shuffle))?)
+    }
+
+    /// Takes the recommendation whose row has `uid` out of what plays next, and
+    /// tells Spotify not to offer it in this playlist again. A recommendation
+    /// that is playing plays on.
+    ///
+    /// Does nothing if we are not the active device.
+    pub fn dismiss_recommendation(&self, uid: String) -> Result<(), Error> {
+        Ok(self
+            .commands
+            .send(SpircCommand::DismissRecommendation(uid))?)
+    }
+
     /// Repeats the playback context according to the value.
     ///
     /// Does nothing if we are not the active device.
@@ -970,6 +999,12 @@ impl SpircTask {
 
         debug!("handling next context {:?}", next_context.uri);
 
+        // Without recommendations it is ordinary shuffle, and says so.
+        let enhanced = next_context.url.as_deref().is_some_and(names_lens);
+        if self.context_resolver.next_is_enhanced() && !enhanced {
+            self.connect_state.set_smart_shuffle(false);
+        }
+
         match self
             .context_resolver
             .apply_next_context(&mut self.connect_state, next_context)
@@ -1120,6 +1155,8 @@ impl SpircTask {
             SpircCommand::VolumeUp => self.handle_volume_up(),
             SpircCommand::VolumeDown => self.handle_volume_down(),
             SpircCommand::Shuffle(shuffle) => self.handle_shuffle(shuffle)?,
+            SpircCommand::SmartShuffle(smart) => self.handle_smart_shuffle(smart, true)?,
+            SpircCommand::DismissRecommendation(uid) => self.handle_dismiss_recommendation(&uid)?,
             SpircCommand::Repeat(repeat) => self.handle_repeat_context(repeat)?,
             SpircCommand::RepeatTrack(repeat) => self.handle_repeat_track(repeat),
             SpircCommand::SetPosition(position) => self.handle_seek(position),
@@ -1623,11 +1660,20 @@ impl SpircTask {
                         self.connect_state.context_uri()
                     )
                 } else {
-                    self.context_resolver.add(ResolveContext::from_context(
-                        update_context.context,
-                        ContextType::Default,
-                        ContextAction::Replace,
-                    ))
+                    let enhanced = self.connect_state.smart_shuffle()
+                        || update_context
+                            .context
+                            .url
+                            .as_deref()
+                            .is_some_and(names_lens);
+                    self.context_resolver.add(
+                        ResolveContext::from_context(
+                            update_context.context,
+                            ContextType::Default,
+                            ContextAction::Replace,
+                        )
+                        .enhanced(enhanced),
+                    )
                 }
                 return Ok(());
             }
@@ -1640,6 +1686,19 @@ impl SpircTask {
                 if !self.connect_state.is_active() {
                     self.handle_activate()
                 }
+
+                // Clients switch the mode once and then send plain play commands, which
+                // are for Smart Shuffle all the same unless they ask for no shuffle.
+                let named = play
+                    .options
+                    .player_options_override
+                    .as_ref()
+                    .and_then(|options| smart_shuffle::mode(&options.modes))
+                    .or_else(|| {
+                        let lens = play.context.url.as_deref().is_some_and(names_lens);
+                        lens.then_some(true)
+                    });
+                let smart = named.unwrap_or_else(|| self.connect_state.smart_shuffle());
 
                 let context = match play.context.uri {
                     Some(s) => PlayContext::Uri(s),
@@ -1658,7 +1717,21 @@ impl SpircTask {
                 let context_options = play
                     .options
                     .player_options_override
-                    .map(Into::into)
+                    .map(|options| {
+                        let shuffle = options.shuffling_context.unwrap_or(smart);
+                        Options {
+                            shuffle,
+                            smart_shuffle: smart,
+                            ..options.into()
+                        }
+                    })
+                    .or_else(|| {
+                        smart.then(|| Options {
+                            shuffle: true,
+                            smart_shuffle: true,
+                            ..Default::default()
+                        })
+                    })
                     .map(LoadContextOptions::Options);
 
                 let fallback_index = play
@@ -1713,9 +1786,16 @@ impl SpircTask {
                     self.handle_repeat_track(repeat_track)
                 }
 
-                let shuffle = set_options.shuffling_context;
-                if let Some(shuffle) = shuffle {
-                    self.handle_shuffle(shuffle)?;
+                let smart = set_options.modes.as_ref().and_then(smart_shuffle::mode);
+                match (set_options.shuffling_context, smart) {
+                    (Some(false), _) => self.handle_shuffle(false)?,
+                    // the client that switched it asked for new recommendations itself
+                    (_, Some(true)) => self.handle_smart_shuffle(true, false)?,
+                    (_, Some(false)) if self.connect_state.smart_shuffle() => {
+                        self.handle_smart_shuffle(false, false)?
+                    }
+                    (Some(true), _) => self.handle_shuffle(true)?,
+                    (None, _) => {}
                 }
             }
             SkipNext(skip_next) => self.handle_next(skip_next.track.map(|t| t.uri))?,
@@ -1763,12 +1843,16 @@ impl SpircTask {
 
         match ctx_uri {
             Some(ref uri) => {
-                self.context_resolver.add(ResolveContext::from_uri(
-                    uri.clone(),
-                    &fallback,
-                    ContextType::Default,
-                    ContextAction::Replace,
-                ));
+                let smart = smart_shuffle::mode(&transfer.options.modes).unwrap_or_default();
+                self.context_resolver.add(
+                    ResolveContext::from_uri(
+                        uri.clone(),
+                        &fallback,
+                        ContextType::Default,
+                        ContextAction::Replace,
+                    )
+                    .enhanced(smart),
+                );
             }
             None => {
                 let all_tracks = transfer
@@ -1924,6 +2008,10 @@ impl SpircTask {
         self.connect_state.reset_options();
 
         let autoplay = matches!(cmd.context_options, Some(LoadContextOptions::Autoplay));
+        let enhanced = matches!(
+            cmd.context_options,
+            Some(LoadContextOptions::Options(ref o)) if o.shuffle && o.smart_shuffle
+        );
         // Playing from the top rather than a chosen track starts a context afresh.
         // Clients start one by picking its first track, so that counts too, unless
         // the context is already playing and the listener picked it from there.
@@ -1937,7 +2025,7 @@ impl SpircTask {
         };
         match cmd.context {
             PlayContext::Uri(uri) => {
-                self.load_context_from_uri(uri, page.as_ref(), autoplay, fresh)
+                self.load_context_from_uri(uri, page.as_ref(), autoplay, fresh, enhanced)
                     .await?
             }
             PlayContext::Tracks(tracks) => self.load_context_from_tracks(tracks)?,
@@ -1960,7 +2048,7 @@ impl SpircTask {
         let index = match cmd_options.playing_track {
             None => None,
             Some(ref playing_track) => Some(match playing_track {
-                PlayingTrack::Index(i) => Ok(*i as usize),
+                PlayingTrack::Index(i) => Ok(self.connect_state.own_track_position(*i as usize)),
                 PlayingTrack::Uri(uri) => {
                     let ctx = self.connect_state.get_context(ContextType::Default)?;
                     ConnectState::find_index_in_context(ctx, |t| &t.uri == uri)
@@ -1977,7 +2065,8 @@ impl SpircTask {
                     "Failed to resolve index by {:?}, using fallback index: {:?} (Error: {why})",
                     cmd_options.playing_track, fallback_index
                 );
-                fallback_index.unwrap_or_default()
+                self.connect_state
+                    .own_track_position(fallback_index.unwrap_or_default())
             })
         });
 
@@ -1988,6 +2077,8 @@ impl SpircTask {
             );
 
             self.connect_state.set_shuffle(options.shuffle);
+            self.connect_state
+                .set_smart_shuffle(options.shuffle && self.connect_state.is_enhanced());
             self.connect_state.set_repeat_context(options.repeat);
             self.connect_state.set_repeat_track(options.repeat_track);
         }
@@ -2031,6 +2122,7 @@ impl SpircTask {
         page: Option<&ContextPage>,
         autoplay: bool,
         fresh: bool,
+        enhanced: bool,
     ) -> Result<(), Error> {
         if !self.connect_state.is_active() {
             self.handle_activate();
@@ -2062,7 +2154,11 @@ impl SpircTask {
                 .get_context(update_context)
                 .is_ok_and(|ctx| ctx.metadata.contains_key(LEXICON_CONTEXT_URL));
 
-        if current_context_uri == &context_uri && fallback == context_uri && !new_set {
+        let enhanced = enhanced && enhanced_playlist(&context_uri).is_some();
+        let same_tracks = enhanced == self.connect_state.is_enhanced();
+
+        if current_context_uri == &context_uri && fallback == context_uri && !new_set && same_tracks
+        {
             debug!("context <{current_context_uri}> didn't change, no resolving required")
         } else {
             debug!("resolving context for load command");
@@ -2074,7 +2170,8 @@ impl SpircTask {
                     update_context,
                     ContextAction::Replace,
                 )
-                .starting_fresh(fresh),
+                .starting_fresh(fresh)
+                .enhanced(enhanced),
             );
             let context = self.context_resolver.get_next_context(Vec::new).await;
             self.handle_next_context(context);
@@ -2195,8 +2292,70 @@ impl SpircTask {
     }
 
     fn handle_shuffle(&mut self, shuffle: bool) -> Result<(), Error> {
+        // Smart Shuffle is a kind of shuffle, so it ends with it.
+        if !shuffle && self.connect_state.smart_shuffle() {
+            self.end_smart_shuffle()?;
+        }
         self.player.emit_shuffle_changed_event(shuffle);
         self.connect_state.handle_shuffle(shuffle)
+    }
+
+    /// `fresh` asks Spotify for new recommendations rather than the last ones.
+    fn handle_smart_shuffle(&mut self, smart: bool, fresh: bool) -> Result<(), Error> {
+        if smart == self.connect_state.smart_shuffle() {
+            return Ok(());
+        }
+        if !smart {
+            self.end_smart_shuffle()?;
+            return self.handle_shuffle(self.connect_state.shuffling_context());
+        }
+
+        if !self.connect_state.shuffling_context() {
+            self.handle_shuffle(true)?;
+        }
+        let context_uri = self.connect_state.context_uri().clone();
+        if enhanced_playlist(&context_uri).is_none() || !self.connect_state.shuffling_context() {
+            debug!("no recommendations for <{context_uri}>, only shuffling it");
+            return Ok(());
+        }
+        self.connect_state.set_smart_shuffle(true);
+        self.context_resolver.add(
+            ResolveContext::from_uri(
+                context_uri,
+                self.connect_state.current_track(|t| &t.uri),
+                ContextType::Default,
+                ContextAction::Replace,
+            )
+            .starting_fresh(fresh)
+            .enhanced(true),
+        );
+        Ok(())
+    }
+
+    fn end_smart_shuffle(&mut self) -> Result<(), Error> {
+        self.connect_state.set_smart_shuffle(false);
+        self.context_resolver.remove_enhanced();
+        if self.connect_state.is_enhanced() {
+            self.connect_state.remove_recommendations()?;
+        }
+        Ok(())
+    }
+
+    fn handle_dismiss_recommendation(&mut self, uid: &str) -> Result<(), Error> {
+        self.connect_state.dismiss_recommendation(uid)?;
+        self.emit_set_queue_event();
+
+        let playlist = enhanced_playlist(self.connect_state.context_uri()).map(str::to_string);
+        if let Some(playlist) = playlist {
+            let (session, uid) = (self.session.clone(), uid.to_string());
+            tokio::spawn(async move {
+                let answer = session.spclient().dismiss_recommendation(&playlist, &uid);
+                if let Err(why) = answer.await {
+                    warn!("Spotify wasn't told of the dismissed recommendation: {why}");
+                }
+            });
+        }
+        Ok(())
     }
 
     fn handle_repeat_context(&mut self, repeat: bool) -> Result<(), Error> {
@@ -2442,12 +2601,15 @@ impl SpircTask {
         }
 
         debug!("playlist modification for current context: {uri}");
-        self.context_resolver.add(ResolveContext::from_uri(
-            uri,
-            self.connect_state.current_track(|t| &t.uri),
-            ContextType::Default,
-            ContextAction::Replace,
-        ));
+        self.context_resolver.add(
+            ResolveContext::from_uri(
+                uri,
+                self.connect_state.current_track(|t| &t.uri),
+                ContextType::Default,
+                ContextAction::Replace,
+            )
+            .enhanced(self.connect_state.smart_shuffle()),
+        );
 
         Ok(())
     }

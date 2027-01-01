@@ -1,10 +1,15 @@
 use librespot_protocol::player::ProvidedTrack;
-use std::fmt::{Display, Formatter};
+use std::{
+    collections::HashMap,
+    fmt::{Display, Formatter},
+};
 
 // providers used by spotify
 const PROVIDER_CONTEXT: &str = "context";
 const PROVIDER_QUEUE: &str = "queue";
 const PROVIDER_AUTOPLAY: &str = "autoplay";
+/// a track Smart Shuffle mixed into the context
+const PROVIDER_ENHANCED: &str = "enhanced_recommendation";
 
 // custom providers, used to identify certain states that we can't handle preemptively, yet
 /// it seems like spotify just knows that the track isn't available, currently we don't have an
@@ -16,7 +21,18 @@ pub enum Provider {
     Context,
     Queue,
     Autoplay,
+    Enhanced,
     Unavailable,
+}
+
+impl Provider {
+    /// The provider a context names for one of its own tracks.
+    pub fn named_by_context(metadata: &HashMap<String, String>) -> Self {
+        match metadata.get("provider").map(String::as_str) {
+            Some(PROVIDER_ENHANCED) => Provider::Enhanced,
+            _ => Provider::Context,
+        }
+    }
 }
 
 impl Display for Provider {
@@ -28,6 +44,7 @@ impl Display for Provider {
                 Provider::Context => PROVIDER_CONTEXT,
                 Provider::Queue => PROVIDER_QUEUE,
                 Provider::Autoplay => PROVIDER_AUTOPLAY,
+                Provider::Enhanced => PROVIDER_ENHANCED,
                 Provider::Unavailable => PROVIDER_UNAVAILABLE,
             }
         )
@@ -36,7 +53,9 @@ impl Display for Provider {
 
 pub trait IsProvider {
     fn is_autoplay(&self) -> bool;
+    /// From the context, whether its own or mixed in by Smart Shuffle.
     fn is_context(&self) -> bool;
+    fn is_enhanced(&self) -> bool;
     fn is_queue(&self) -> bool;
     fn is_unavailable(&self) -> bool;
 
@@ -49,7 +68,11 @@ impl IsProvider for ProvidedTrack {
     }
 
     fn is_context(&self) -> bool {
-        self.provider == PROVIDER_CONTEXT
+        self.provider == PROVIDER_CONTEXT || self.is_enhanced()
+    }
+
+    fn is_enhanced(&self) -> bool {
+        self.provider == PROVIDER_ENHANCED
     }
 
     fn is_queue(&self) -> bool {

@@ -12,6 +12,7 @@ use crate::{
         ConnectState, SPOTIFY_MAX_NEXT_TRACKS_SIZE, StateError,
         metadata::Metadata,
         provider::{IsProvider, Provider},
+        smart_shuffle::names_lens,
     },
 };
 use protobuf::MessageField;
@@ -30,6 +31,20 @@ pub struct StateContext {
     pub index: ContextIndex,
     /// Where the tracks continue, for contexts that stream in pages like DJ.
     pub next_page_url: Option<String>,
+    /// Read through Smart Shuffle's lens, with recommendations among the tracks.
+    pub enhanced: bool,
+}
+
+impl StateContext {
+    /// Undoes shuffling.
+    pub fn restore_order(&mut self) {
+        if self.enhanced {
+            self.tracks
+                .sort_by_key(|track| track.get_context_index().unwrap_or(usize::MAX));
+        } else {
+            self.tracks.unshuffle()
+        }
+    }
 }
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Hash, Eq)]
@@ -110,7 +125,7 @@ impl ConnectState {
         if let Ok(ctx) = self.get_context_mut(ContextType::Default) {
             ctx.remove_shuffle_seed();
             ctx.remove_initial_track();
-            ctx.tracks.unshuffle()
+            ctx.restore_order()
         }
 
         match reset_as {
@@ -230,6 +245,7 @@ impl ConnectState {
                     Some(0),
                     None,
                 );
+                new_context.enhanced = context.url.as_deref().is_some_and(names_lens);
 
                 // when we update the same context, we should try to preserve the previous position
                 // otherwise we might load the entire context twice, unless it's the search context
@@ -383,6 +399,7 @@ impl ConnectState {
             metadata,
             index: ContextIndex::new(),
             next_page_url: page.next_page_url.filter(|url| !url.is_empty()),
+            enhanced: false,
         }
     }
 
@@ -464,7 +481,7 @@ impl ConnectState {
         let provider = if self.unavailable_uri.contains(&uri) {
             Provider::Unavailable
         } else {
-            provider.unwrap_or(Provider::Context)
+            provider.unwrap_or_else(|| Provider::named_by_context(&ctx_track.metadata))
         };
 
         // assumption: the uid is used as unique-id of any item

@@ -4,7 +4,11 @@ use crate::{
         autoplay_context_request::AutoplayContextRequest, context::Context,
         transfer_state::TransferState,
     },
-    state::{ConnectState, context::ContextType},
+    state::{
+        ConnectState,
+        context::ContextType,
+        smart_shuffle::{enhanced_playlist, through_lens},
+    },
 };
 use std::{
     cmp::PartialEq,
@@ -35,8 +39,11 @@ pub(super) struct ResolveContext {
     update: ContextType,
     action: ContextAction,
     /// Started by the listener rather than restored, so a session like DJ's
-    /// begins with a set it hasn't played yet.
+    /// begins with a set it hasn't played yet, and Smart Shuffle with new
+    /// recommendations.
     fresh: bool,
+    /// Read through Smart Shuffle's lens, where the context allows it.
+    enhanced: bool,
 }
 
 impl ResolveContext {
@@ -47,11 +54,17 @@ impl ResolveContext {
             update: ContextType::Default,
             action: ContextAction::Append,
             fresh: false,
+            enhanced: false,
         }
     }
 
     pub fn starting_fresh(mut self, fresh: bool) -> Self {
         self.fresh = fresh;
+        self
+    }
+
+    pub fn enhanced(mut self, enhanced: bool) -> Self {
+        self.enhanced = enhanced;
         self
     }
 
@@ -68,6 +81,7 @@ impl ResolveContext {
             update,
             action,
             fresh: false,
+            enhanced: false,
         }
     }
 
@@ -78,6 +92,7 @@ impl ResolveContext {
             update,
             action,
             fresh: false,
+            enhanced: false,
         }
     }
 
@@ -225,6 +240,16 @@ impl ContextResolver {
         None
     }
 
+    /// Whether the next context is to be read through Smart Shuffle's lens.
+    pub fn next_is_enhanced(&self) -> bool {
+        self.find_next().is_some_and(|(next, _, _)| next.enhanced)
+    }
+
+    /// Drops the contexts still to be read through Smart Shuffle's lens.
+    pub fn remove_enhanced(&mut self) {
+        self.queue.retain(|resolve| !resolve.enhanced)
+    }
+
     pub fn has_next(&self) -> bool {
         self.find_next().is_some()
     }
@@ -237,6 +262,10 @@ impl ContextResolver {
 
         match next.update {
             ContextType::Default => {
+                if let Some(ctx) = self.get_enhanced_context(next).await {
+                    return Ok(ctx);
+                }
+
                 let mut ctx = if resolve_uri.starts_with("hm://") {
                     // the next page of a context that streams in pages
                     self.session
@@ -309,6 +338,36 @@ impl ContextResolver {
                     ..Default::default()
                 };
                 self.session.spclient().get_autoplay_context(&request).await
+            }
+        }
+    }
+
+    /// The context with Spotify's recommendations mixed in, or `None` to read it
+    /// as it is.
+    async fn get_enhanced_context(&self, next: &ResolveContext) -> Option<Context> {
+        let uri = next.context_uri();
+        let playlist = next.enhanced.then(|| enhanced_playlist(uri)).flatten()?;
+        let spclient = self.session.spclient();
+
+        if next.fresh {
+            if let Err(why) = spclient.reset_recommendations(playlist).await {
+                debug!("no new recommendations for {uri}, keeping the last ones: {why}");
+            }
+        }
+
+        match spclient.get_context(&through_lens(playlist)).await {
+            Ok(mut ctx) if ctx.pages.iter().any(|page| !page.tracks.is_empty()) => {
+                ctx.uri = Some(uri.to_string());
+                ctx.url = Some(format!("context://{}", through_lens(uri)));
+                Some(ctx)
+            }
+            Ok(_) => {
+                warn!("Smart Shuffle has nothing for {uri}");
+                None
+            }
+            Err(why) => {
+                warn!("Smart Shuffle can't read {uri}: {why}");
+                None
             }
         }
     }

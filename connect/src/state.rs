@@ -5,6 +5,7 @@ mod metadata;
 mod options;
 pub(super) mod provider;
 mod restrictions;
+pub(super) mod smart_shuffle;
 mod tracks;
 mod transfer;
 
@@ -305,6 +306,7 @@ impl ConnectState {
                 // that "AI" dj thingy only available to specific regions/users
                 supports_dj: true,
                 supports_rooms: false,
+                supports_smart_shuffle_mode: true,
                 // AudioQuality::HIFI is available, further investigation necessary
                 supported_audio_quality: EnumOrUnknown::new(AudioQuality::VERY_HIGH),
 

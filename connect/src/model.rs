@@ -1,5 +1,6 @@
 use crate::{
     core::dealer::protocol::SkipTo, protocol::context_player_options::ContextPlayerOptionOverrides,
+    state::smart_shuffle,
 };
 
 use std::ops::Deref;
@@ -66,6 +67,8 @@ pub enum LoadContextOptions {
 pub struct Options {
     /// Start the context in shuffle mode
     pub shuffle: bool,
+    /// With `shuffle`, mix Spotify's recommendations in, where the context allows it
+    pub smart_shuffle: bool,
     /// Start the context in repeat mode
     pub repeat: bool,
     /// Start the context, repeating the first track until skipped or manually disabled
@@ -76,6 +79,7 @@ impl From<ContextPlayerOptionOverrides> for Options {
     fn from(value: ContextPlayerOptionOverrides) -> Self {
         Self {
             shuffle: value.shuffling_context.unwrap_or_default(),
+            smart_shuffle: smart_shuffle::mode(&value.modes).unwrap_or_default(),
             repeat: value.repeating_context.unwrap_or_default(),
             repeat_track: value.repeating_track.unwrap_or_default(),
         }

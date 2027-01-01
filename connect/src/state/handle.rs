@@ -4,6 +4,7 @@ use crate::{
         ConnectState,
         context::{ContextType, ResetContext},
         metadata::Metadata,
+        provider::IsProvider,
     },
 };
 use protobuf::MessageField;
@@ -27,6 +28,13 @@ impl ConnectState {
         }
 
         match self.current_track(|t| t.get_context_index()) {
+            Some(current_index) if self.current_track(|t| t.is_enhanced()) => {
+                // the playlist itself doesn't hold the playing recommendation
+                let playing = self.current_track(MessageField::clone);
+                self.reset_playback_to_position(Some(current_index))?;
+                self.player_mut().track = playing;
+                Ok(())
+            }
             Some(current_index) => self.reset_playback_to_position(Some(current_index)),
             None => {
                 let ctx = self.get_context(ContextType::Default)?;
