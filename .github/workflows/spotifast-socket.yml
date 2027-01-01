@@ -2,7 +2,9 @@ name: Spotifast playback connections
 
 on:
   push:
-    branches: [spotifast-dev]
+    branches: [spotifast-dev, spotifast-dj]
+  pull_request:
+    branches: [spotifast-dj]
   workflow_dispatch:
 
 permissions:

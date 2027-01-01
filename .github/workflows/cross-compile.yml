@@ -3,7 +3,7 @@ name: cross-compile
 
 "on":
   push:
-    branches: [dev, master]
+    branches: [dev, master, spotifast-dj]
     paths-ignore:
       - "**.md"
       - "docs/**"
